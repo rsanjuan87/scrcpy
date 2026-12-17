@@ -1,0 +1,339 @@
+name: FUP tools
+
+# Builds what the FUP desktop app downloads on first run: the scrcpy client for
+# macOS arm64, macOS x64, Linux x64 and Windows x64, the scrcpy-server of this
+# fork, SHA256SUMS and tools_manifest.json (which also pins Google's adb).
+#
+# - Push a tag `fup-tools-X.Y.Z`: build everything and publish the GitHub release.
+# - workflow_dispatch: build everything and keep it as workflow artifacts; set
+#   `publish` to also create the release (it creates the tag on the chosen ref).
+#
+# The client is built with the upstream release scripts (release/build_*.sh), which
+# link every dependency statically (macOS, Linux) or ship the DLLs (Windows). adb is
+# not part of these archives: FUP gets it from Google (see release/fup_package_client.sh).
+
+on:
+  push:
+    tags:
+      - 'fup-tools-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, fup-tools-X.Y.Z (required to publish)'
+        required: false
+      publish:
+        description: 'Create the GitHub release from this run'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      scrcpy_version: ${{ steps.v.outputs.scrcpy_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Read and check versions
+        id: v
+        run: |
+          # The release tag must look like fup-tools-X.Y.Z
+          if ! [[ "$RELEASE_TAG" =~ ^fup-tools-[0-9]+(\.[0-9]+)+$ ]]
+          then
+              if [[ "${{ github.event_name }}" == push || "${{ github.event.inputs.publish }}" == true ]]
+              then
+                  echo "Invalid release tag: $RELEASE_TAG (expected fup-tools-X.Y.Z)" >&2
+                  exit 1
+              fi
+              echo "Not a release tag ($RELEASE_TAG), building only"
+          fi
+          # Client and server must be the same scrcpy version
+          meson_v=$(sed -n "s/^ *version: '\([0-9.]*\)',.*/\1/p" meson.build | head -1)
+          gradle_v=$(sed -n 's/^ *versionName "\(.*\)"/\1/p' server/build.gradle | head -1)
+          echo "meson=$meson_v gradle=$gradle_v"
+          if [[ -z "$meson_v" || "$meson_v" != "$gradle_v" ]]
+          then
+              echo "Client ($meson_v) and server ($gradle_v) versions differ" >&2
+              exit 1
+          fi
+          echo "scrcpy_version=$meson_v" >> "$GITHUB_OUTPUT"
+
+  server:
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      GRADLE: gradle  # use native gradle instead of ./gradlew in scripts
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Build
+        run: release/build_server.sh
+
+      - name: Check version and FUP changes
+        run: |
+          release/fup_check_server.sh release/work/build-server/server/scrcpy-server \
+              "${{ needs.meta.outputs.scrcpy_version }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: scrcpy-server
+          path: release/work/build-server/server/scrcpy-server
+
+  client-macos-arm64:
+    needs: [meta, server]
+    runs-on: macos-latest
+    env:
+      VERSION: v${{ needs.meta.outputs.scrcpy_version }}
+    steps:
+      - name: Check architecture
+        run: |
+            [[ "$(uname -m)" == arm64 ]] || { echo "Unexpected architecture" >&2; exit 1; }
+
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: brew install meson nasm libiconv zlib automake autoconf libtool wget
+
+      - name: Download scrcpy-server
+        uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-server
+          path: release/work/build-server/server/
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: 11.0  # lowest macOS that runs on Apple silicon
+        run: release/build_macos.sh aarch64
+
+      - name: Package
+        run: release/fup_package_client.sh macos-aarch64 tar.gz
+
+      - name: Check self-contained and run with a clean environment
+        run: |
+          d=$(mktemp -d)
+          tar xzf release/output/scrcpy-macos-aarch64-$VERSION.tar.gz -C "$d"
+          release/fup_check_macos_client.sh "$d/scrcpy-macos-aarch64-$VERSION" "${VERSION#v}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-macos-arm64
+          path: release/output/*.tar.gz
+
+  client-macos-x64:
+    needs: [meta, server]
+    runs-on: macos-15-intel
+    env:
+      VERSION: v${{ needs.meta.outputs.scrcpy_version }}
+    steps:
+      - name: Check architecture
+        run: |
+            [[ "$(uname -m)" == x86_64 ]] || { echo "Unexpected architecture" >&2; exit 1; }
+
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install dependencies
+        # Same as upstream: meson and ninja from PyPI (no Homebrew bottles for Intel)
+        run: |
+            pipx install meson
+            pipx install ninja
+            echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
+            brew install nasm libiconv zlib automake wget
+
+      - name: Download scrcpy-server
+        uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-server
+          path: release/work/build-server/server/
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: 10.13
+        run: release/build_macos.sh x86_64
+
+      - name: Package
+        run: release/fup_package_client.sh macos-x86_64 tar.gz
+
+      - name: Check self-contained and run with a clean environment
+        run: |
+          d=$(mktemp -d)
+          tar xzf release/output/scrcpy-macos-x86_64-$VERSION.tar.gz -C "$d"
+          release/fup_check_macos_client.sh "$d/scrcpy-macos-x86_64-$VERSION" "${VERSION#v}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-macos-x64
+          path: release/output/*.tar.gz
+
+  client-linux-x64:
+    needs: [meta, server]
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: v${{ needs.meta.outputs.scrcpy_version }}
+    steps:
+      - name: Check architecture
+        run: |
+            [[ "$(uname -m)" == x86_64 ]] || { echo "Unexpected architecture" >&2; exit 1; }
+
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+        # https://wiki.libsdl.org/SDL3/README-linux#build-dependencies
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y meson ninja-build nasm ffmpeg libavcodec-dev \
+             libavdevice-dev libavformat-dev libavutil-dev libswresample-dev \
+             libusb-1.0-0 libusb-1.0-0-dev libv4l-dev \
+             libasound2-dev libpulse-dev \
+             libaudio-dev libfribidi-dev libjack-dev libsndio-dev libx11-dev libxext-dev \
+             libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+             libxkbcommon-dev libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
+             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
+             libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Download scrcpy-server
+        uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-server
+          path: release/work/build-server/server/
+
+      - name: Build
+        run: release/build_linux.sh x86_64
+
+      - name: Package
+        run: release/fup_package_client.sh linux-x86_64 tar.gz
+
+      - name: Smoke test
+        run: |
+          d=$(mktemp -d)
+          tar xzf release/output/scrcpy-linux-x86_64-$VERSION.tar.gz -C "$d"
+          ldd "$d/scrcpy-linux-x86_64-$VERSION/scrcpy"
+          "$d/scrcpy-linux-x86_64-$VERSION/scrcpy" --version | head -1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-linux-x64
+          path: release/output/*.tar.gz
+
+  client-windows-x64:
+    needs: [meta, server]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: v${{ needs.meta.outputs.scrcpy_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y meson ninja-build nasm \
+             mingw-w64 mingw-w64-tools libz-mingw-w64-dev
+
+      - name: Download scrcpy-server
+        uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-server
+          path: release/work/build-server/server/
+
+      - name: Build (cross-compile with mingw)
+        run: release/build_windows.sh 64
+
+      - name: Package
+        run: release/fup_package_client.sh win64 zip
+
+      - name: Check contents
+        run: |
+          unzip -l release/output/scrcpy-win64-$VERSION.zip
+          unzip -l release/output/scrcpy-win64-$VERSION.zip | grep -q "scrcpy-win64-$VERSION/scrcpy.exe"
+          unzip -l release/output/scrcpy-win64-$VERSION.zip | grep -q "scrcpy-win64-$VERSION/scrcpy-server"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-windows-x64
+          path: release/output/*.zip
+
+  release:
+    needs:
+      - meta
+      - server
+      - client-macos-arm64
+      - client-macos-x64
+      - client-linux-x64
+      - client-windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: assets-in/
+
+      - name: Collect assets
+        run: |
+          mkdir -p assets
+          cp assets-in/scrcpy-server/scrcpy-server assets/
+          cp assets-in/client-*/* assets/
+          ls -l assets
+
+      - name: Checksums and manifest
+        env:
+          SCRCPY_VERSION: ${{ needs.meta.outputs.scrcpy_version }}
+        run: |
+          # Same file as FUP's tools/make_tools_manifest.py
+          python3 release/fup_make_tools_manifest.py \
+              --release "$RELEASE_TAG" \
+              --assets-dir assets \
+              --scrcpy-version "$SCRCPY_VERSION" \
+              --fetch-adb --check-urls adb \
+              --out assets/tools_manifest.json
+          cat assets/tools_manifest.json
+          (cd assets && sha256sum scrcpy-server scrcpy-*.tar.gz scrcpy-*.zip > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Keep assets as workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: fup-tools-release-assets
+          path: assets/
+
+      - name: Publish release
+        if: github.event_name == 'push' || github.event.inputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRCPY_VERSION: ${{ needs.meta.outputs.scrcpy_version }}
+        run: |
+          notes="FUP tools. scrcpy client and server $SCRCPY_VERSION built from this fork; adb is downloaded from Google (see tools_manifest.json)."
+          if [[ "${{ github.event_name }}" == push ]]
+          then
+              target=(--verify-tag)
+          else
+              target=(--target "${{ github.sha }}")
+          fi
+          gh release create "$RELEASE_TAG" assets/* \
+              --repo "${{ github.repository }}" \
+              --title "$RELEASE_TAG" --notes "$notes" "${target[@]}"
