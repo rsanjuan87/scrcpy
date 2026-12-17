@@ -30,6 +30,7 @@
 #include "uhid/gamepad_uhid.h"
 #include "uhid/keyboard_uhid.h"
 #include "uhid/mouse_uhid.h"
+#include "uhid/mouse_xhid.h"
 
 #ifdef HAVE_USB
 # include "usb/aoa_hid.h"
@@ -82,6 +83,7 @@ struct scrcpy {
     union {
         struct sc_mouse_sdk mouse_sdk;
         struct sc_mouse_uhid mouse_uhid;
+        struct sc_mouse_xhid mouse_xhid;
 #ifdef HAVE_USB
         struct sc_mouse_aoa mouse_aoa;
 #endif
@@ -784,6 +786,12 @@ aoa_complete:
                 goto end;
             }
             mp = &s->mouse_uhid.mouse_processor;
+        } else if (options->mouse_input_mode == SC_MOUSE_INPUT_MODE_XHID) {
+            bool ok = sc_mouse_xhid_init(&s->mouse_xhid, &s->controller, NULL);
+            if (!ok) {
+                goto end;
+            }
+            mp = &s->mouse_xhid.mouse_processor;
         }
 
         if (options->gamepad_input_mode == SC_GAMEPAD_INPUT_MODE_UHID) {
@@ -890,14 +898,19 @@ aoa_complete:
                 .mipmaps = options->mipmaps,
                 .fullscreen = options->fullscreen,
                 .start_fps_counter = options->start_fps_counter,
-            .resizable_new_display = resizable_new_display,
-            .resolution_factor = resolution_factor,
+                .resizable_new_display = resizable_new_display,
+                .resolution_factor = resolution_factor,
         };
 
         if (!sc_screen_init(&s->screen, &screen_params)) {
             goto end;
         }
         screen_initialized = true;
+
+        // Configure screen for XHID mouse if it's being used
+        if (options->mouse_input_mode == SC_MOUSE_INPUT_MODE_XHID) {
+            sc_mouse_xhid_set_screen(&s->mouse_xhid, &s->screen);
+        }
 
         if (options->video_playback) {
             struct sc_frame_source *src = &s->video_decoder.frame_source;
