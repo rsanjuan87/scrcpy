@@ -13,8 +13,11 @@ the portrait fix in `Size.constrain()`.
   keeping the window aspect ratio. There is no `max-size` clamp and the declared encoder
   capabilities are not applied.
 - **Software encoder fallback.** If the hardware encoder rejects the size, the server switches to
-  the software encoder (`c2.android.*` preferred) at the same size instead of downsizing. If that
-  also fails, the error is final.
+  the software encoder (`c2.android.*` preferred) at the same size instead of downsizing.
+- **Real encoder limit.** If the software encoder rejects the size too (its real limit is around
+  2.5k px on many phones, and no encoder of the phone goes beyond), the size shrinks by 8% per
+  attempt, keeping the aspect ratio, until it is accepted. The limit found is kept for the next
+  resizes, and the client scales the picture to fill the window (`--render-fit=letterbox`).
 - **Portrait sizes (`Size.constrain`).** The major range uses the widest of the width and height
   ranges, and the minor range is queried in the right orientation, so a portrait size is no
   longer clamped to the landscape limits.

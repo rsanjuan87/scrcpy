@@ -245,17 +245,16 @@ public class SurfaceEncoder implements AsyncProcessor {
             }
         }
 
-        if (isUnlimitedFlexDisplay()) {
-            // A flex display follows the client window with no size limit. If the hardware
-            // encoder rejects the size, use the software encoder at the same size (never
-            // downsize). If that fails too, the error is final.
-            if (softwareEncoder || findSoftwareEncoder(streamer.getCodec().getMimeType()) == null) {
-                return false;
-            }
+        if (isUnlimitedFlexDisplay() && !softwareEncoder && findSoftwareEncoder(streamer.getCodec().getMimeType()) != null) {
+            // A flex display follows the client window with no size limit: if the hardware
+            // encoder rejects the size, use the software encoder at the same size first.
             Ln.i("The encoder rejected " + currentSize + ", switching to the software encoder");
             switchToSoftware = true;
             return true;
         }
+        // Past this point the encoder in use is the last resort: its limit is real (for example
+        // 2560 px for the software H.264 encoder of many phones), so the size shrinks step by step
+        // until it is accepted. The limit found is kept for the next resizes.
 
         if (!downsizeOnError) {
             // Must fail immediately
@@ -266,7 +265,7 @@ public class SurfaceEncoder implements AsyncProcessor {
             // Shrink step by step until the encoder accepts the size
             int alignment = videoConstraints.getAlignment();
             int current = Math.max(currentSize.getWidth(), currentSize.getHeight());
-            int next = current * 85 / 100 / alignment * alignment;
+            int next = current * 92 / 100 / alignment * alignment;
             if (next < MIN_SOFTWARE_DOWNSIZE) {
                 return false;
             }
